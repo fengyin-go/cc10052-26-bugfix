@@ -14,6 +14,13 @@ class Store:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+        # 跨模块治理单据单独存放，避免把辅助集合暴露成第 21 个业务模块。
+        self.offline_previews: dict[str, dict[str, Any]] = {}
+        self.offline_receipts: dict[str, dict[str, Any]] = {}
+        self.trial_qualifications: dict[str, dict[str, Any]] = {}
+        self.metric_results: dict[str, dict[str, Any]] = {}
+        self.event_samples: list[dict[str, Any]] = []
+        self.audit_log: list[dict[str, Any]] = []
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)

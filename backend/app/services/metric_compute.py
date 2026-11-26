@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.governance import reproduce_metric_result
+from app.services.impact import metric_dependency_report, now_iso
 from app.store import store
 
 
@@ -22,23 +24,117 @@ class MetricComputeService(BaseModuleService):
     ACTION_RULES = {"启动作业": "执行中", "重试计算": "计算失败"}
     NEGATIVE_ACTIONS = []
 
+    def run_action(self, entry_id: int, action: str, payload: dict[str, Any] | None = None):
+        payload = payload or {}
+        options = {**payload, **(payload.get("options") or {})}
+        options.pop("action", None)
+        if action == "启动作业":
+            return self.start_job(entry_id, **options)
+        if action == "重试计算":
+            return self.retry_failed_job(entry_id)
+        if action in {"复现结果", "复现历史结果"}:
+            result_id = options.get("result_id") or options.get("identifier") or entry_id
+            return reproduce_metric_result(str(result_id))
+        return super().run_action(entry_id, action)
+
     # ---- 业务扩展：窗口计算与结果下发 ----
 
-    def start_job(self, entry_id: int) -> dict[str, Any]:
-        """启动计算作业，推进窗口水位并在完成后写入显著性检验批次。"""
+    def create_entry(self, values: dict[str, Any]):
+        entry, missing = super().create_entry(values)
+        if entry is not None:
+            for key in ("metric_id", "formula_snapshot", "dependency_fingerprint",
+                        "trial_id", "approval_receipt_id", "sample_cutoff"):
+                if key in values and values[key] not in (None, ""):
+                    entry[key] = values[key]
+        return entry, missing
+
+    def start_job(self, entry_id: int, **options: Any) -> dict[str, Any]:
+        """启动计算作业，推进窗口水位并在完成后写入显著性检验批次。
+
+        新作业以口径公式中的真实事件依赖为准；引用已下线事件时拒绝计算，
+        并明确返回哪些事件数据未被使用。
+        """
         entry = store.find(self.MODULE, entry_id)
         if entry is None or entry.get("status") != "待执行":
             return {"ok": False, "message": "仅待执行作业可启动"}
-        metric = next(
-            (m for m in store.rows("metric_catalog") if m.get("指标编码") == entry.get("指标编码")),
-            None,
-        )
-        if metric is None or metric.get("status") != "已生效":
-            return {"ok": False, "message": f"口径 {entry.get('指标编码')} 未生效，禁止计算"}
+
+        metric = self._resolve_metric(entry, options)
+        if metric is None:
+            return {"ok": False, "message": f"口径 {entry.get('指标编码')} 不存在，禁止计算"}
+
+        report = metric_dependency_report(metric)
+        if report["blocked"]:
+            denied_codes = [ref.get("event_code") for ref in report["offline_references"]]
+            entry["status"] = "计算失败"
+            entry["作业状态"] = "已阻断"
+            entry["pending"] = False
+            entry["abnormal"] = True
+            entry["blocked"] = True
+            entry["block_reason"] = "公式真实依赖已下线事件，新作业不得读取这些事件"
+            entry["dependency_report"] = report
+            entry["data_access"] = {
+                "allowed": False,
+                "used_event_codes": [],
+                "used_events": [],
+                "denied_event_codes": denied_codes,
+                "denied_events": denied_codes,
+                "post_offline_buy_used": False,
+                "rule": "offline_event_reference_denied_for_new_computation",
+            }
+            return {
+                "ok": False,
+                "message": "作业被口径依赖校验阻断：" + "；".join(report["explanations"]),
+                "entry": entry,
+                "job": entry,
+                "dependency_report": report,
+                "data_access": entry["data_access"],
+                "used_events": [],
+                "denied_events": denied_codes,
+                "blocked": True,
+                "usable": False,
+            }
+
+        if metric.get("status") != "已生效":
+            return {"ok": False, "message": f"口径 {entry.get('指标编码')} 未生效，禁止计算",
+                    "dependency_report": report}
+
         entry["status"] = "已完成"
         entry["pending"] = False
+        entry["abnormal"] = False
+        entry["blocked"] = False
         entry["作业状态"] = "已完成"
         entry["窗口水位"] = datetime.now(timezone.utc).isoformat()
+        used_codes = sorted({str(ref.get("event_code")) for ref in report.get("references", [])})
+        entry["used_events"] = used_codes
+        entry["dependency_report"] = report
+        entry["data_access"] = {
+            "allowed": True,
+            "used_event_codes": used_codes,
+            "used_events": used_codes,
+            "denied_event_codes": [],
+            "post_offline_buy_used": False,
+        }
+        result_id = f"MR-JOB-{entry_id}"
+        entry["dependency_evidence_id"] = result_id
+        evidence = {
+            "result_id": result_id,
+            "result_type": "compute_job_result",
+            "job_id": entry_id,
+            "metric_id": metric.get("id"),
+            "metric_code": entry.get("指标编码", ""),
+            "指标编码": entry.get("指标编码", ""),
+            "formula": metric.get("计算口径", ""),
+            "计算口径": metric.get("计算口径", ""),
+            "formula_fingerprint": report.get("formula_fingerprint"),
+            "window": entry.get("计算窗口", ""),
+            "watermark": entry.get("窗口水位"),
+            "dependency_basis": report,
+            "data_access": entry["data_access"],
+            "computed_at": now_iso(),
+            "historical_reproducible": True,
+        }
+        store.metric_results[result_id] = {**evidence, "id": result_id, "status": "已计算"}
+        entry["result_id"] = result_id
         test_rows = store.rows("significance_test")
         test_rows.append({
             "id": max((int(r.get("id", 0)) for r in test_rows), default=0) + 1,
@@ -51,13 +147,79 @@ class MetricComputeService(BaseModuleService):
             "pending": True,
             "abnormal": False,
         })
-        return {"ok": True, "message": f"作业 {entry_id} 计算完成并登记检验批次"}
+        return {"ok": True, "message": f"作业 {entry_id} 计算完成并登记检验批次",
+                "entry": entry, "dependency_report": report,
+                "data_access": entry["data_access"], "used_events": used_codes,
+                "result_id": result_id}
+
+    def _resolve_metric(self, job: dict[str, Any], options: dict[str, Any]) -> dict[str, Any] | None:
+        metric_id = options.get("metric_id") or job.get("metric_id")
+        if metric_id not in (None, ""):
+            try:
+                metric = store.find("metric_catalog", int(metric_id))
+                if metric:
+                    return metric
+            except (TypeError, ValueError):
+                pass
+        code = job.get("指标编码")
+        rows = [m for m in store.rows("metric_catalog") if m.get("指标编码") == code]
+        fingerprint = job.get("dependency_fingerprint") or options.get("formula_fingerprint")
+        if fingerprint:
+            for metric in rows:
+                if metric_dependency_report(metric).get("formula_fingerprint") == fingerprint:
+                    return metric
+        formula = job.get("formula_snapshot") or options.get("formula")
+        if formula:
+            for metric in rows:
+                if str(metric.get("计算口径", "")) == str(formula):
+                    return metric
+        return rows[0] if rows else None
+
+    def create_job(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+        """以领域服务入口创建新计算作业，供“同一公式发起全新作业”调用。"""
+        return self.create_entry(values)
+
+    def reproduce_job_result(self, identifier: Any) -> dict[str, Any]:
+        result_id = str(identifier)
+        if not result_id.startswith("MR-"):
+            job = store.find(self.MODULE, int(identifier)) if str(identifier).isdigit() else None
+            if job and job.get("result_id"):
+                result_id = str(job["result_id"])
+            elif str(identifier).isdigit():
+                result_id = f"MR-JOB-{int(identifier)}"
+        return reproduce_metric_result(result_id)
+
+    def reproduce_result(self, identifier: Any) -> dict[str, Any]:
+        return self.reproduce_job_result(identifier)
 
     def retry_failed_job(self, entry_id: int) -> dict[str, Any]:
         """重试计算失败作业，重算窗口并登记异常事件。"""
         entry = store.find(self.MODULE, entry_id)
         if entry is None or entry.get("status") != "计算失败":
             return {"ok": False, "message": "仅计算失败作业可重试"}
+        metric = self._resolve_metric(entry, {})
+        if metric is not None:
+            report = metric_dependency_report(metric)
+            if report["blocked"]:
+                denied_codes = [ref.get("event_code") for ref in report["offline_references"]]
+                entry["作业状态"] = "已阻断"
+                entry["blocked"] = True
+                entry["block_reason"] = "公式仍真实依赖已下线事件，不能继续受理计算"
+                entry["dependency_report"] = report
+                entry["data_access"] = {
+                    "allowed": False,
+                    "used_events": [],
+                    "denied_events": denied_codes,
+                    "rule": "offline_event_reference_denied_for_retry",
+                }
+                return {
+                    "ok": False,
+                    "message": "重试被依赖校验阻断：" + "；".join(report["explanations"]),
+                    "entry": entry,
+                    "dependency_report": report,
+                    "denied_events": denied_codes,
+                    "blocked": True,
+                }
         entry["status"] = "执行中"
         entry["pending"] = True
         entry["作业状态"] = "执行中"

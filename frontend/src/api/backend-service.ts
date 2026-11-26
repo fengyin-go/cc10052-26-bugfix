@@ -16,7 +16,7 @@ export async function listEntries(
 
 export async function createEntry(
   key: string,
-  values: Record<string, string>,
+  values: Record<string, unknown>,
 ): Promise<ActionResult> {
   const response = await request(`/api/${key}`, {
     method: 'POST',
@@ -29,12 +29,36 @@ export async function runAction(
   key: string,
   id: number,
   action: string,
+  payload: Record<string, unknown> = {},
 ): Promise<ActionResult> {
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({ action, ...payload }),
   })
   return await response.json()
+}
+
+export async function getDomainJson<T = Record<string, unknown>>(path: string): Promise<T> {
+  const response = await request(path)
+  if (!response.ok) throw new Error('治理信息读取失败')
+  return (await response.json()) as T
+}
+
+export async function postDomainJson<T = Record<string, unknown>>(
+  path: string,
+  payload: Record<string, unknown> = {},
+): Promise<T> {
+  const response = await request(path, { method: 'POST', body: JSON.stringify(payload) })
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    let detail = '治理操作失败'
+    if (data && typeof data === 'object' && 'detail' in data) {
+      const raw = (data as { detail: unknown }).detail
+      detail = typeof raw === 'string' ? raw : JSON.stringify(raw)
+    }
+    throw new Error(detail)
+  }
+  return data as T
 }
 
 export async function downloadEntries(
